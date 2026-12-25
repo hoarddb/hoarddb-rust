@@ -10,7 +10,7 @@ use crate::frame::{self, op, Frame};
 use crate::rawdoc;
 use crate::wire::topology;
 use std::collections::HashMap;
-use std::sync::MutexGuard;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const FIRST_BACKOFF: Duration = Duration::from_millis(50);
@@ -57,6 +57,14 @@ impl Kind {
     }
 }
 
+/// One request as it goes out, under the ID every send of it carries.
+struct Outgoing<'p> {
+    opcode: u8,
+    payload: &'p [u8],
+    id: [u8; 16],
+    kind: Kind,
+}
+
 /// What is known about a write after one send, least certain last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Word {
@@ -97,6 +105,81 @@ impl Links {
             None => self.primary.as_mut(),
             Some(addr) => self.peers.get_mut(addr),
         }
+    }
+}
+
+/// A lock whose waiters give up at a deadline. The standard mutex waits without limit,
+/// and a call that waits for the connection has only its own timeout to wait in.
+pub(crate) struct Gate<T> {
+    slot: Mutex<Option<T>>,
+    returned: Condvar,
+}
+
+/// The value of a [`Gate`] while one caller has it; dropping it gives the value back.
+pub(crate) struct Held<'g, T> {
+    gate: &'g Gate<T>,
+    value: Option<T>,
+}
+
+impl<T> Gate<T> {
+    pub(crate) fn new(value: T) -> Gate<T> {
+        Gate {
+            slot: Mutex::new(Some(value)),
+            returned: Condvar::new(),
+        }
+    }
+
+    /// Take the value, waiting for it no later than `deadline`.
+    fn take_until(&self, deadline: Option<Instant>) -> Option<Held<'_, T>> {
+        // The slot holds the value or nothing, so a panic elsewhere cannot leave it
+        // half-written and a poisoned lock is still sound to use.
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(value) = slot.take() {
+                return Some(Held {
+                    gate: self,
+                    value: Some(value),
+                });
+            }
+            slot = match deadline {
+                None => self.returned.wait(slot).unwrap_or_else(|p| p.into_inner()),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    self.returned
+                        .wait_timeout(slot, left)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+
+    /// Run `work` on the value. `None` when another caller still had the value at
+    /// `deadline`: `work` did not run.
+    pub(crate) fn hold_until<R>(
+        &self,
+        deadline: Instant,
+        work: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let mut held = self.take_until(Some(deadline))?;
+        held.value.as_mut().map(work)
+    }
+
+    /// Take the value for as long as the caller keeps what is returned.
+    #[cfg(test)]
+    pub(crate) fn lock(&self) -> Option<Held<'_, T>> {
+        self.take_until(None)
+    }
+}
+
+impl<T> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        let mut slot = self.gate.slot.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = self.value.take();
+        self.gate.returned.notify_one();
     }
 }
 
@@ -230,9 +313,14 @@ impl Client {
             .ok_or_else(|| Error::Transport("no connection".into()))
     }
 
-    /// Send one request under one request ID, resend it as the retry table allows
-    /// until `request_timeout` has passed, and decode its answer. A connection that
-    /// lost an answer, or gave one that cannot be used, is never used again.
+    /// The point in time one call of the public API ends at: `request_timeout` from
+    /// now. A call made of several requests (a declaration read first, a resend
+    /// after a refusal) takes it once and gives it to each of them.
+    pub(crate) fn deadline(&self) -> Instant {
+        Instant::now() + self.request_timeout
+    }
+
+    /// [`Client::call_by`] for a call that is this one request and nothing else.
     pub(crate) fn call<T>(
         &self,
         opcode: u8,
@@ -241,12 +329,58 @@ impl Client {
         kind: Kind,
         decode: impl FnOnce(Frame) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.call_by(self.deadline(), opcode, payload, request_id, kind, decode)
+    }
+
+    /// Send one request under one request ID, resend it as the retry table allows
+    /// until `deadline`, and decode its answer. A connection that lost an answer, or
+    /// gave one that cannot be used, is never used again.
+    pub(crate) fn call_by<T>(
+        &self,
+        deadline: Instant,
+        opcode: u8,
+        payload: &[u8],
+        request_id: Option<[u8; 16]>,
+        kind: Kind,
+        decode: impl FnOnce(Frame) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         conn::check_payload_size(payload.len())?;
         let id = request_id.unwrap_or_else(frame::new_request_id);
-        let deadline = Instant::now() + self.request_timeout;
-        // The guarded state is only ever replaced whole, so a panic elsewhere cannot
-        // leave it half-written.
-        let mut links: MutexGuard<'_, Links> = self.links.lock().unwrap_or_else(|p| p.into_inner());
+        // The time spent waiting for another thread's call to finish is part of this
+        // call's timeout. A call that used it all up was never sent: it is refused as
+        // that, and the connection the other call was using is left alone.
+        self.links
+            .hold_until(deadline, |links| {
+                let request = Outgoing {
+                    opcode,
+                    payload,
+                    id,
+                    kind,
+                };
+                self.exchange(links, deadline, request, decode)
+            })
+            .unwrap_or_else(|| {
+                Err(Error::Transport(format!(
+                    "the request waited its whole request_timeout ({:?}) for the connection while other calls on this Client were using it, so it was not sent and nothing was applied; raise request_timeout, or give each thread its own Client",
+                    self.request_timeout
+                )))
+            })
+    }
+
+    /// One request on the session's connections, which the caller holds.
+    fn exchange<T>(
+        &self,
+        links: &mut Links,
+        deadline: Instant,
+        request: Outgoing<'_>,
+        decode: impl FnOnce(Frame) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let Outgoing {
+            opcode,
+            payload,
+            id,
+            kind,
+        } = request;
         let mut trail: Option<Word> = None;
         let mut backoff = FIRST_BACKOFF;
         let mut owner: Option<String> = None;
@@ -262,8 +396,17 @@ impl Client {
             }
         };
         loop {
+            // A send after the deadline would fail in the socket and take a sound
+            // connection with it; no time left means this attempt is not made.
+            if Instant::now() >= deadline {
+                let unsent = Error::Transport(format!(
+                    "the request_timeout ({:?}) ran out before the request could be sent, so this attempt sent nothing; raise request_timeout if the server needs longer to answer",
+                    self.request_timeout
+                ));
+                return Err(settle(trail, redirect.take().unwrap_or(unsent)));
+            }
             let target = owner.as_deref();
-            let answer = match self.link(&mut links, target, deadline) {
+            let answer = match self.link(links, target, deadline) {
                 Ok(conn) => {
                     conn.set_deadline(deadline);
                     conn.send(opcode, payload, id)
@@ -332,7 +475,7 @@ impl Client {
                 STALE_EPOCH => {
                     if !refreshed_topology {
                         refreshed_topology = true;
-                        if self.refresh_topology(&mut links, target, deadline) {
+                        if self.refresh_topology(links, target, deadline) {
                             continue;
                         }
                     }
@@ -452,5 +595,53 @@ fn unknown_outcome(id: [u8; 16], kind: Kind, cause: Error) -> Error {
             "the outcome of this write is unknown: the server may or may not have applied it ({cause}). {advice}"
         ),
         cause: Box::new(cause),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::scripted::{send, Fake, Login, PING, PONG, RING_KEYED};
+    use crate::Client;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_call_that_waited_its_whole_timeout_for_the_connection_sends_nothing() {
+        let fake = Fake::start(
+            |_| Login::Ok,
+            |request, stream| {
+                send(stream, PONG, request.frame.request_id, Vec::new());
+                true
+            },
+        );
+        // The scripted server's options give a request 400 ms.
+        let client = Client::connect(fake.options()).unwrap();
+        let started = Instant::now();
+        let (answer, waited) = std::thread::scope(|scope| {
+            // Stand in for another thread's call that has the connection in use.
+            let in_use = client.links.lock();
+            let waiting = scope.spawn(|| {
+                let answer = client.raw_request(RING_KEYED, Vec::new(), None);
+                (answer, started.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(900));
+            drop(in_use);
+            waiting.join().unwrap()
+        });
+
+        let err = answer.expect_err("the call had no time left to be sent in");
+        assert!(
+            !err.is_unknown_outcome(),
+            "nothing was sent, so nothing can have been applied: {err}"
+        );
+        assert!(fake.seen(RING_KEYED).is_empty());
+        assert!(
+            waited < Duration::from_millis(800),
+            "the call came back {waited:?} after it began, later than its timeout allows"
+        );
+        assert!(err.to_string().contains("request_timeout"), "{err}");
+
+        // The connection was in use, not broken: the session still has it.
+        client.raw_request(PING, Vec::new(), None).unwrap();
+        assert_eq!(fake.dials(), 1, "a sound connection was closed");
     }
 }

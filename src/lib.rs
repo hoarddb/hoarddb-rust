@@ -38,3 +38,11 @@ pub use client::{
 };
 
 pub use conn::Error;
+
+// The scripted server of the integration tests, for the unit tests that need a live
+// connection. It names this crate the way a program does.
+#[cfg(test)]
+extern crate self as hoarddb;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod scripted;

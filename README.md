@@ -97,8 +97,15 @@ let client = hoarddb::Client::connect_uri(
 
 `Client::bucket` and `Bucket::entity` and `Entity::store` are cheap handles; they
 do no I/O until a method is called. The bucket id, declaration version and field
-ids are fetched from `describe_bucket` on first use and refreshed once when the
-server answers `SCHEMA_NOT_CURRENT`.
+ids are fetched from `describe_bucket` on first use and kept. The driver reads
+them again, once per call, when the server answers `SCHEMA_NOT_CURRENT`, when
+the server no longer knows the bucket's ID (the bucket was dropped and created
+again), and when a call names a field the kept declaration does not have
+(another client may have added it). A field that is still missing after that
+is an error and nothing is sent.
+
+`alter_bucket` adds and drops fields. It refuses a `FieldDecl` that carries an
+aggregate or an expiry path: the server takes those only in `create_bucket`.
 
 ### What the driver speaks
 
@@ -151,7 +158,10 @@ two-sighting session-ending rule).
 
 ### Retries and the outcome of a write
 
-Every call has `Options::request_timeout` (default 30 s) for all of its sends.
+Every call has `Options::request_timeout` (default 30 s) for everything it
+does: reading the bucket's declaration, waiting for the connection while
+another thread's call uses it, the send, and every later send. A call that
+runs out of time before it could be sent says so and is not an unknown outcome.
 Inside that time the driver resends as the retry rules allow:
 
 - A read is sent again after a lost connection, and on `UNAVAILABLE`,
@@ -190,12 +200,26 @@ match users.push("ada", "Purchases", &doc! { "item" => "coffee" }) {
 For an admin command, run the matching `describe_*` to see whether it took
 effect.
 
+A batch answers per operation. When a batch was answered, sent again (every
+`UNAVAILABLE` answer said `not_applied`) and the second send failed, `send`
+still returns the answers: an operation the first answer settled keeps that
+answer, and an operation whose second send may have reached the server has
+`write_outcome: unknown` in its error. Send the batch again under the same
+request ID (`Batch::send_with`) or read the state back.
+
+`pop`, `pop_n`, `take`, `claim` and `inc_after` return what the server sent
+back. If an element of that answer cannot be decoded, the write is already
+applied, and the error is `Error::UnknownOutcome` with the request ID rather
+than a decode error.
+
 ### Connection, errors and limits
 
 - A frame is at most 32 MiB. The driver refuses a larger request before it
   writes a byte.
 - A `Client` uses one connection at a time and is safe to share between
   threads. A connection that lost an answer is closed and replaced.
+- `Error` is `#[non_exhaustive]`: give a `match` on it a wildcard arm.
+  `source()` of an unknown outcome is what happened last.
 - Server refusals are `Error::Ring(RingError)` with the numeric code, the
   server's message, structured detail and optional `write_outcome`. Branch on
   `Error::is_not_found`, `Error::is_expired`, `ring_code` and `write_outcome`,

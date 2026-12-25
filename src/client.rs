@@ -8,7 +8,7 @@
 use crate::auth;
 use crate::bson::{self, Document, Value};
 use crate::conn::{CachedKeys, Error, ServerInfo, TrustOptions};
-use crate::exchange::{self, Kind, Links};
+use crate::exchange::{self, Gate, Kind, Links};
 use crate::frame::{self, op, Frame};
 use crate::rawdoc::{self, RawDoc, RawEntry};
 use crate::wire::{admin, batch, entries, error, keyed, list, reply, topology};
@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 7433;
 pub const MAX_BATCH_OPS: usize = 255;
+const NOT_FOUND: u16 = 0x01;
+const PERMISSION_DENIED: u16 = 0x03;
+const UNAVAILABLE: u16 = 0x06;
+/// The words of the server's refusal of a bucket ID it does not have.
+const UNKNOWN_BUCKET_ID: &str = "no bucket has the id";
 
 #[derive(Clone)]
 pub struct Options {
@@ -289,6 +294,29 @@ pub struct UserDescription {
     pub user: UserRow,
 }
 
+/// Why a request could not be built from a bucket's declaration.
+enum Unbuilt {
+    /// It names a field the declaration in hand does not have. That declaration may
+    /// be older than an alter by another client, so it is read again once before
+    /// the caller is told the field is not there.
+    Undeclared(String),
+    Invalid(String),
+}
+
+impl From<String> for Unbuilt {
+    fn from(message: String) -> Unbuilt {
+        Unbuilt::Invalid(message)
+    }
+}
+
+impl From<Unbuilt> for Error {
+    fn from(unbuilt: Unbuilt) -> Error {
+        match unbuilt {
+            Unbuilt::Undeclared(message) | Unbuilt::Invalid(message) => Error::Protocol(message),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BucketMeta {
     info: BucketInfo,
@@ -304,7 +332,7 @@ pub(crate) struct Settings {
 }
 
 pub struct Client {
-    pub(crate) links: Mutex<Links>,
+    pub(crate) links: Gate<Links>,
     info: ServerInfo,
     pub(crate) request_timeout: Duration,
     meta: Mutex<HashMap<(String, String), BucketMeta>>,
@@ -396,6 +424,31 @@ fn member<'d>(doc: &'d RawDoc, key: &str) -> Result<&'d RawEntry, Error> {
     })
 }
 
+/// True for the server's refusal of a bucket ID it does not have, which is what a
+/// cached declaration is answered with after its bucket was dropped.
+fn unknown_bucket_id(refusal: &Error) -> bool {
+    let message = match refusal {
+        Error::Ring(e) if e.code == PERMISSION_DENIED => &e.message,
+        Error::NotFound { message, .. } => message,
+        _ => return false,
+    };
+    message.contains(UNKNOWN_BUCKET_ID)
+}
+
+/// True for one answer of a batch or a get-many that a declaration read again can
+/// change: the schema moved, or the bucket ID is not known.
+fn answered_for_an_old_declaration(refusal: &error::RingError) -> bool {
+    refusal.code == exchange::SCHEMA_NOT_CURRENT
+        || (matches!(refusal.code, NOT_FOUND | PERMISSION_DENIED)
+            && refusal.message.contains(UNKNOWN_BUCKET_ID))
+}
+
+fn same_declaration(was: &BucketInfo, now: &BucketInfo) -> bool {
+    was.bucket_id == now.bucket_id
+        && was.decl_version == now.decl_version
+        && was.schema_version_seen == now.schema_version_seen
+}
+
 fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -435,7 +488,7 @@ impl Client {
         let info = conn.info.clone();
         let keys = conn.cached_keys().clone();
         Ok(Client {
-            links: Mutex::new(Links::with_primary(conn)),
+            links: Gate::new(Links::with_primary(conn)),
             info,
             request_timeout: opts.request_timeout,
             meta: Mutex::new(HashMap::new()),
@@ -576,16 +629,27 @@ impl Client {
     // -----------------------------------------------------------------------
 
     fn admin(&self, doc: RawDoc) -> Result<Answered<'_>, Error> {
+        self.admin_by(doc, self.deadline())
+    }
+
+    fn admin_by(&self, doc: RawDoc, deadline: Instant) -> Result<Answered<'_>, Error> {
         let payload = doc.encode();
         admin::decode_ring_admin(&payload).map_err(Error::Decode)?;
         let kind = admin_kind(doc.get("cmd").and_then(|e| e.as_str().ok()).unwrap_or(""));
         let id = frame::new_request_id();
-        let doc = self.call(op::RING_ADMIN, &payload, Some(id), kind, |frame| {
-            expect_reply("RING_ADMIN", &frame)?;
-            admin::decode_ring_admin_reply(&frame.payload)
-                .map(|r| r.raw)
-                .map_err(Error::Decode)
-        })?;
+        let doc = self.call_by(
+            deadline,
+            op::RING_ADMIN,
+            &payload,
+            Some(id),
+            kind,
+            |frame| {
+                expect_reply("RING_ADMIN", &frame)?;
+                admin::decode_ring_admin_reply(&frame.payload)
+                    .map(|r| r.raw)
+                    .map_err(Error::Decode)
+            },
+        )?;
         Ok(Answered {
             client: self,
             doc,
@@ -779,6 +843,19 @@ impl Client {
         add: &[FieldDecl],
         drop: &[String],
     ) -> Result<BucketInfo, Error> {
+        // The alter command carries field names and types only. Sending the fields
+        // without the rest would answer Ok for a change that was made in part.
+        for field in add {
+            let extra = match (field.aggregates.is_empty(), &field.expire_path) {
+                (false, _) => "an aggregate",
+                (true, Some(_)) => "an expiry path",
+                (true, None) => continue,
+            };
+            return Err(Error::Protocol(format!(
+                "alter_bucket cannot add field {:?} with {extra}: the server takes aggregates and expiry paths only when the bucket is created. Declare the field in create_bucket, or add it here without {extra}",
+                field.name
+            )));
+        }
         let (add_entry, _, _) = fields_entries(add)?;
         let drop_entry = RawEntry::array(
             "drop",
@@ -810,21 +887,30 @@ impl Client {
                 RawEntry::string("confirm", confirm),
             ],
         })?;
-        self.meta
-            .lock()
-            .ok()
-            .map(|mut m| m.remove(&(database.to_string(), name.to_string())));
+        self.forget_bucket(database, name);
         Ok(())
     }
 
     pub fn describe_bucket(&self, database: &str, name: &str) -> Result<BucketInfo, Error> {
-        let r = self.admin(RawDoc {
-            entries: vec![
-                RawEntry::string("cmd", "describe_bucket"),
-                RawEntry::string("database", database),
-                RawEntry::string("bucket", name),
-            ],
-        })?;
+        self.describe_by(database, name, self.deadline())
+    }
+
+    fn describe_by(
+        &self,
+        database: &str,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<BucketInfo, Error> {
+        let r = self.admin_by(
+            RawDoc {
+                entries: vec![
+                    RawEntry::string("cmd", "describe_bucket"),
+                    RawEntry::string("database", database),
+                    RawEntry::string("bucket", name),
+                ],
+            },
+            deadline,
+        )?;
         let info = r.read(parse_bucket_info)?;
         self.cache_bucket(database, name, info.clone());
         Ok(info)
@@ -1074,22 +1160,31 @@ impl Client {
         }
     }
 
-    fn meta_for(&self, database: &str, name: &str) -> Result<BucketMeta, Error> {
-        if let Ok(map) = self.meta.lock() {
-            if let Some(m) = map.get(&(database.to_string(), name.to_string())) {
-                return Ok(m.clone());
-            }
+    fn forget_bucket(&self, database: &str, name: &str) {
+        if let Ok(mut map) = self.meta.lock() {
+            map.remove(&(database.to_string(), name.to_string()));
         }
-        let info = self.describe_bucket(database, name)?;
-        let mut fields = HashMap::new();
-        for f in &info.fields {
-            fields.insert(f.name.clone(), f.clone());
-        }
-        Ok(BucketMeta { info, fields })
     }
 
-    fn refresh_meta(&self, database: &str, name: &str) -> Result<BucketMeta, Error> {
-        let info = self.describe_bucket(database, name)?;
+    fn cached_meta(&self, database: &str, name: &str) -> Option<BucketMeta> {
+        let map = self.meta.lock().ok()?;
+        map.get(&(database.to_string(), name.to_string())).cloned()
+    }
+
+    fn meta_for(&self, database: &str, name: &str, deadline: Instant) -> Result<BucketMeta, Error> {
+        match self.cached_meta(database, name) {
+            Some(meta) => Ok(meta),
+            None => self.refresh_meta(database, name, deadline),
+        }
+    }
+
+    fn refresh_meta(
+        &self,
+        database: &str,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<BucketMeta, Error> {
+        let info = self.describe_by(database, name, deadline)?;
         let mut fields = HashMap::new();
         for f in &info.fields {
             fields.insert(f.name.clone(), f.clone());
@@ -1106,18 +1201,34 @@ impl Client {
         build: F,
     ) -> Result<reply::RingReply, Error>
     where
-        F: Fn(&BucketMeta, &[u8]) -> Result<keyed::RingKeyedRequest, String>,
+        F: Fn(&BucketMeta, &[u8]) -> Result<keyed::RingKeyedRequest, Unbuilt>,
     {
         let enc_id = keyed::encode_string_id(id);
-        let mut meta = self.meta_for(database, bucket)?;
+        // One timeout for the whole call: reading the declaration, the send, and
+        // every send after a refusal draw on the same request_timeout.
+        let deadline = self.deadline();
+        // A declaration read in this call is not read again for a field it lacks.
+        let (mut meta, mut relearned) = match self.cached_meta(database, bucket) {
+            Some(meta) => (meta, false),
+            None => (self.refresh_meta(database, bucket, deadline)?, true),
+        };
         // One ID for every send of this request, the resend after a re-read
         // declaration included: that is what lets the owner apply it once.
         let request_id = request_id.unwrap_or_else(frame::new_request_id);
-        let mut redeclared = false;
+        let (mut redeclared, mut redescribed) = (false, false);
         loop {
-            let request = build(&meta, &enc_id).map_err(Error::Protocol)?;
+            let request = match build(&meta, &enc_id) {
+                Ok(request) => request,
+                Err(Unbuilt::Undeclared(_)) if !relearned => {
+                    relearned = true;
+                    meta = self.refresh_meta(database, bucket, deadline)?;
+                    continue;
+                }
+                Err(unbuilt) => return Err(unbuilt.into()),
+            };
             let payload = keyed::encode_ring_keyed(&request).map_err(Error::Protocol)?;
-            let answered = self.call(
+            let answered = self.call_by(
+                deadline,
                 op::RING_KEYED,
                 &payload,
                 Some(request_id),
@@ -1127,7 +1238,18 @@ impl Client {
             match answered {
                 Err(Error::Ring(e)) if e.code == exchange::SCHEMA_NOT_CURRENT && !redeclared => {
                     redeclared = true;
-                    meta = self.refresh_meta(database, bucket)?;
+                    meta = self.refresh_meta(database, bucket, deadline)?;
+                }
+                // The cached declaration may be of a bucket that was dropped and created
+                // again under the name. The refusal wrote nothing, so the request goes
+                // out once more, and only when the declaration really is another one.
+                Err(refusal) if unknown_bucket_id(&refusal) && !redescribed => {
+                    redescribed = true;
+                    let fresh = self.refresh_meta(database, bucket, deadline)?;
+                    if same_declaration(&meta.info, &fresh.info) {
+                        return Err(refusal);
+                    }
+                    meta = fresh;
                 }
                 answered => return answered,
             }
@@ -1138,6 +1260,7 @@ impl Client {
         Batch {
             client: self,
             ops: Vec::new(),
+            buckets: Vec::new(),
         }
     }
 }
@@ -1433,29 +1556,49 @@ impl<'a> Bucket<'a> {
         ids: &[String],
         fields: Option<&[String]>,
     ) -> Result<Vec<GetAnswer>, Error> {
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let mut reads = Vec::new();
-        for id in ids {
-            let enc_id = keyed::encode_string_id(id);
-            let (class, form) = match fields {
-                Some(fs) => (
-                    keyed::CLASS_GET_FIELDS,
-                    keyed::ReadForm::GetFields(fs.to_vec()),
-                ),
-                None => (keyed::CLASS_GET, keyed::ReadForm::Get),
-            };
-            reads.push(keyed::RingRead {
-                class,
-                bucket_id: meta.info.bucket_id,
-                decl_version: meta.info.decl_version,
-                schema_version_seen: meta.info.schema_version_seen,
-                enc_id,
-                field_id: 0,
-                form,
-                options: keyed::ReadOptions::default(),
-            });
+        let reads_under = |meta: &BucketMeta| -> Vec<keyed::RingRead> {
+            ids.iter()
+                .map(|id| {
+                    let (class, form) = match fields {
+                        Some(fs) => (
+                            keyed::CLASS_GET_FIELDS,
+                            keyed::ReadForm::GetFields(fs.to_vec()),
+                        ),
+                        None => (keyed::CLASS_GET, keyed::ReadForm::Get),
+                    };
+                    keyed::RingRead {
+                        class,
+                        bucket_id: meta.info.bucket_id,
+                        decl_version: meta.info.decl_version,
+                        schema_version_seen: meta.info.schema_version_seen,
+                        enc_id: keyed::encode_string_id(id),
+                        field_id: 0,
+                        form,
+                        options: keyed::ReadOptions::default(),
+                    }
+                })
+                .collect()
+        };
+        let deadline = self.client.deadline();
+        let meta = self.client.meta_for(&self.database, &self.name, deadline)?;
+        let answers = self.client.get_many_reads(&reads_under(&meta), deadline)?;
+        let old = answers.iter().any(|a| {
+            a.error
+                .as_ref()
+                .is_some_and(answered_for_an_old_declaration)
+        });
+        if !old {
+            return Ok(answers);
         }
-        self.client.get_many_reads(&reads)
+        // Reads write nothing, so they go out once more under the declaration in
+        // force, unless it is the one they were just refused under.
+        let fresh = self
+            .client
+            .refresh_meta(&self.database, &self.name, deadline)?;
+        if same_declaration(&meta.info, &fresh.info) {
+            return Ok(answers);
+        }
+        self.client.get_many_reads(&reads_under(&fresh), deadline)
     }
 
     // Store verbs delegated to Bucket methods (document id, field, args).
@@ -1467,22 +1610,23 @@ impl<'a> Bucket<'a> {
             "the store {field} of {id} in {}.{} is empty",
             self.database, self.name
         );
-        let r = self.store_verb(id, field, keyed::VERB_POP, Vec::new())?;
+        let (sent, request_id) = self.under_one_id();
+        let r = sent.store_verb(id, field, keyed::VERB_POP, Vec::new())?;
         if r.elements.is_empty() {
             return Err(Error::NotFound {
                 expired: false,
                 message: err_msg,
             });
         }
-        bson::decode_document(&r.elements[0]).map_err(|e| Error::Decode(e.to_string()))
+        self.taken(request_id, &r.elements[..1])?
+            .pop()
+            .ok_or_else(|| Error::Decode("pop reply has no element".into()))
     }
     pub fn pop_n(&self, id: &str, field: &str, n: usize) -> Result<Vec<Document>, Error> {
         let arg = pop_arg(n)?;
-        let r = self.store_verb(id, field, keyed::VERB_POP, arg)?;
-        r.elements
-            .iter()
-            .map(|b| bson::decode_document(b).map_err(|e| Error::Decode(e.to_string())))
-            .collect()
+        let (sent, request_id) = self.under_one_id();
+        let r = sent.store_verb(id, field, keyed::VERB_POP, arg)?;
+        self.taken(request_id, &r.elements)
     }
     pub fn put(
         &self,
@@ -1495,14 +1639,17 @@ impl<'a> Bucket<'a> {
     }
     pub fn take(&self, id: &str, field: &str, key: &str) -> Result<Document, Error> {
         let arg = take_arg(key)?;
-        let r = self.store_verb(id, field, keyed::VERB_TAKE, arg)?;
+        let (sent, request_id) = self.under_one_id();
+        let r = sent.store_verb(id, field, keyed::VERB_TAKE, arg)?;
         if r.elements.is_empty() {
             return Err(Error::NotFound {
                 expired: false,
                 message: format!("key {key:?} is not in {field} of {id}"),
             });
         }
-        bson::decode_document(&r.elements[0]).map_err(|e| Error::Decode(e.to_string()))
+        self.taken(request_id, &r.elements[..1])?
+            .pop()
+            .ok_or_else(|| Error::Decode("take reply has no element".into()))
     }
     pub fn inc(
         &self,
@@ -1520,12 +1667,18 @@ impl<'a> Bucket<'a> {
         key: &str,
         increments: &Document,
     ) -> Result<(Document, WriteResult), Error> {
-        let r = self.inc_with(id, field, key, increments, true)?;
-        let bytes = r
-            .elements
-            .first()
-            .ok_or_else(|| Error::Decode("inc return-after reply has no element".into()))?;
-        let doc = bson::decode_document(bytes).map_err(|e| Error::Decode(e.to_string()))?;
+        let (sent, request_id) = self.under_one_id();
+        let r = sent.inc_with(id, field, key, increments, true)?;
+        let missing = || {
+            let unanswered = Error::Decode("inc return-after reply has no element".into());
+            self.client
+                .unusable_answer(request_id, Kind::OnceWrite, unanswered)
+        };
+        let after = r.elements.first().ok_or_else(missing)?;
+        let doc = self
+            .taken(request_id, std::slice::from_ref(after))?
+            .pop()
+            .ok_or_else(missing)?;
         Ok((doc, r))
     }
     fn inc_with(
@@ -1562,14 +1715,14 @@ impl<'a> Bucket<'a> {
         self.store_verb(id, field, keyed::VERB_PUSH, arg)
     }
     pub fn peek(&self, id: &str, field: &str, count: u16) -> Result<ElementPage, Error> {
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let field_info = require_field(&meta, field)?;
-        if field_info.ty == "blobStore" {
-            return Err(Error::Protocol(format!(
-                "a blobStore field {field:?} answers only count"
-            )));
-        }
+        let field_name = field.to_string();
         let build = move |meta: &BucketMeta, enc_id: &[u8]| {
+            let field_info = require_field(meta, &field_name)?;
+            if field_info.ty == "blobStore" {
+                return Err(Unbuilt::Invalid(format!(
+                    "a blobStore field {field_name:?} answers only count"
+                )));
+            }
             Ok(keyed::RingKeyedRequest {
                 prologue: keyed::Prologue::default(),
                 read: Some(keyed::RingRead {
@@ -1598,10 +1751,10 @@ impl<'a> Bucket<'a> {
         after: &[u8],
     ) -> Result<ElementPage, Error> {
         let limit = if limit == 0 { 100 } else { limit };
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let field_info = require_field(&meta, field)?;
         let after = after.to_vec();
+        let field_name = field.to_string();
         let build = move |meta: &BucketMeta, enc_id: &[u8]| {
+            let field_info = require_field(meta, &field_name)?;
             Ok(keyed::RingKeyedRequest {
                 prologue: keyed::Prologue::default(),
                 read: Some(keyed::RingRead {
@@ -1626,9 +1779,9 @@ impl<'a> Bucket<'a> {
         element_page(&r)
     }
     pub fn store_count(&self, id: &str, field: &str) -> Result<i64, Error> {
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let field_info = require_field(&meta, field)?;
+        let field_name = field.to_string();
         let build = move |meta: &BucketMeta, enc_id: &[u8]| {
+            let field_info = require_field(meta, &field_name)?;
             Ok(keyed::RingKeyedRequest {
                 prologue: keyed::Prologue::default(),
                 read: Some(keyed::RingRead {
@@ -1651,19 +1804,19 @@ impl<'a> Bucket<'a> {
             .ok_or_else(|| Error::Decode("store count reply has no count".into()))
     }
     pub fn store_get(&self, id: &str, field: &str, key: &str) -> Result<Document, Error> {
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let field_info = require_field(&meta, field)?;
-        if matches!(
-            field_info.ty.as_str(),
-            "fifoStore" | "lifoStore" | "blobStore"
-        ) {
-            return Err(Error::Protocol(format!(
-                "store_get is not answered by a {} field",
-                field_info.ty
-            )));
-        }
         let key_owned = key.to_string();
+        let field_name = field.to_string();
         let build = move |meta: &BucketMeta, enc_id: &[u8]| {
+            let field_info = require_field(meta, &field_name)?;
+            if matches!(
+                field_info.ty.as_str(),
+                "fifoStore" | "lifoStore" | "blobStore"
+            ) {
+                return Err(Unbuilt::Invalid(format!(
+                    "store_get is not answered by a {} field",
+                    field_info.ty
+                )));
+            }
             Ok(keyed::RingKeyedRequest {
                 prologue: keyed::Prologue::default(),
                 read: Some(keyed::RingRead {
@@ -1693,9 +1846,9 @@ impl<'a> Bucket<'a> {
         bson::decode_document(&r.elements[0]).map_err(|e| Error::Decode(e.to_string()))
     }
     pub fn claim(&self, id: &str, field: &str, count: u16) -> Result<Lease, Error> {
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let field_info = require_field(&meta, field)?;
+        let field_name = field.to_string();
         let build = move |meta: &BucketMeta, enc_id: &[u8]| {
+            let field_info = require_field(meta, &field_name)?;
             Ok(keyed::RingKeyedRequest {
                 prologue: keyed::Prologue::default(),
                 read: None,
@@ -1716,15 +1869,16 @@ impl<'a> Bucket<'a> {
                 }),
             })
         };
+        let (sent, request_id) = self.under_one_id();
         let r = self
             .client
-            .keyed(&self.database, &self.name, id, self.request_id, build)?;
+            .keyed(&self.database, &self.name, id, sent.request_id, build)?;
         let lease = r
             .lease
             .as_ref()
             .and_then(|b| b.as_slice().try_into().ok())
             .unwrap_or([0u8; 16]);
-        let elements = decode_elements(&r.elements)?;
+        let elements = self.taken(request_id, &r.elements)?;
         Ok(Lease { lease, elements })
     }
     pub fn ack(&self, id: &str, field: &str, lease: [u8; 16]) -> Result<LeaseChange, Error> {
@@ -1758,12 +1912,12 @@ impl<'a> Bucket<'a> {
         class: u8,
         _expect: u8,
     ) -> Result<LeaseChange, Error> {
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let field_info = require_field(&meta, field)?;
         if lease == [0u8; 16] {
             return Err(Error::Protocol("a lease id is all zeros".into()));
         }
+        let field_name = field.to_string();
         let build = move |meta: &BucketMeta, enc_id: &[u8]| {
+            let field_info = require_field(meta, &field_name)?;
             Ok(keyed::RingKeyedRequest {
                 prologue: keyed::Prologue::default(),
                 read: None,
@@ -1795,14 +1949,14 @@ impl<'a> Bucket<'a> {
         })
     }
     pub fn lease_get(&self, id: &str, field: &str, lease: [u8; 16]) -> Result<Lease, Error> {
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let field_info = require_field(&meta, field)?;
         if lease == [0u8; 16] {
             return Err(Error::Protocol(
                 "a lease_get of an all-zero lease id is refused".into(),
             ));
         }
+        let field_name = field.to_string();
         let build = move |meta: &BucketMeta, enc_id: &[u8]| {
+            let field_info = require_field(meta, &field_name)?;
             Ok(keyed::RingKeyedRequest {
                 prologue: keyed::Prologue::default(),
                 read: Some(keyed::RingRead {
@@ -1836,6 +1990,29 @@ impl<'a> Bucket<'a> {
             elements,
         })
     }
+    /// This handle with the request ID of its next call settled, and that ID: the
+    /// caller's own when one was given, a new one otherwise. A call that must name
+    /// its request ID in an error after the server answered starts here.
+    fn under_one_id(&self) -> (Bucket<'a>, [u8; 16]) {
+        let request_id = self.request_id.unwrap_or_else(frame::new_request_id);
+        (self.with_request_id(request_id), request_id)
+    }
+
+    /// Decode the elements a write took out of a store or changed in it. The server
+    /// answered, so the write is applied and the elements are no longer where they
+    /// were. Bytes that cannot be read are therefore not a read that failed and can
+    /// be tried again: the error is the one for a write the driver cannot account
+    /// for, under the request ID it went out with.
+    fn taken(&self, request_id: [u8; 16], elements: &[Vec<u8>]) -> Result<Vec<Document>, Error> {
+        decode_elements(elements).map_err(|unreadable| {
+            let cause = Error::Decode(format!(
+                "the server answered this write, but an element of the answer could not be decoded ({unreadable}); read the store back before sending it again"
+            ));
+            self.client
+                .unusable_answer(request_id, Kind::OnceWrite, cause)
+        })
+    }
+
     fn store_verb(
         &self,
         id: &str,
@@ -1843,9 +2020,9 @@ impl<'a> Bucket<'a> {
         verb: u8,
         arg: Vec<u8>,
     ) -> Result<WriteResult, Error> {
-        let meta = self.client.meta_for(&self.database, &self.name)?;
-        let field_info = require_field(&meta, field)?;
+        let field_name = field.to_string();
         let build = move |meta: &BucketMeta, enc_id: &[u8]| {
+            let field_info = require_field(meta, &field_name)?;
             Ok(keyed::RingKeyedRequest {
                 prologue: keyed::Prologue::default(),
                 read: None,
@@ -2022,6 +2199,8 @@ impl Update {
 pub struct Batch<'a> {
     client: &'a Client,
     ops: Vec<keyed::Op>,
+    /// The (database, bucket) of each operation, in the order of `ops`.
+    buckets: Vec<(String, String)>,
 }
 
 impl<'a> Batch<'a> {
@@ -2050,10 +2229,14 @@ impl<'a> Batch<'a> {
         let payload = batch::encode_ring_batch(&req).map_err(Error::Protocol)?;
         let sent = self.ops.len();
         let request_id = request_id.unwrap_or_else(frame::new_request_id);
-        let deadline = Instant::now() + self.client.request_timeout;
+        let deadline = self.client.deadline();
         let mut backoff = Duration::from_millis(50);
+        // The answers of the last send the server answered, kept while the frame is
+        // sent again: what they say was applied stays applied whatever comes next.
+        let mut answered: Option<Vec<reply::RingAnswer>> = None;
         loop {
-            let r = self.client.call(
+            let sent_again = self.client.call_by(
+                deadline,
                 op::RING_BATCH,
                 &payload,
                 Some(request_id),
@@ -2067,36 +2250,85 @@ impl<'a> Batch<'a> {
                             if r.answers.len() == 1 { "" } else { "s" }
                         )));
                     }
-                    Ok(r)
+                    Ok(r.answers)
                 },
-            )?;
+            );
+            let answers = match (sent_again, answered.take()) {
+                (Ok(answers), _) => answers,
+                (Err(failure), None) => return Err(failure),
+                (Err(failure), Some(earlier)) => {
+                    return Ok(self.finish(after_a_failed_resend(earlier, &failure, request_id)))
+                }
+            };
             // The frame is resent whole, under its ID, only when every UNAVAILABLE
             // answer in it says the operation was not applied.
-            let mut unavailable = r.answers.iter().filter_map(|a| match a {
-                reply::RingAnswer::Error(e) if e.code == 0x06 => Some(e),
+            let mut unavailable = answers.iter().filter_map(|a| match a {
+                reply::RingAnswer::Error(e) if e.code == UNAVAILABLE => Some(e),
                 _ => None,
             });
             let resend = unavailable.clone().next().is_some()
                 && unavailable.all(|e| e.write_outcome.as_deref() == Some("not_applied"));
             if resend && exchange::pause(&mut backoff, deadline) {
+                answered = Some(answers);
                 continue;
             }
-            return Ok(r
-                .answers
-                .into_iter()
-                .map(|a| match a {
-                    reply::RingAnswer::Reply(rr) => BatchAnswer {
-                        result: Some(write_result(&rr)),
-                        error: None,
-                    },
-                    reply::RingAnswer::Error(e) => BatchAnswer {
-                        result: None,
-                        error: Some(e),
-                    },
-                })
-                .collect());
+            return Ok(self.finish(answers));
         }
     }
+
+    fn finish(&self, answers: Vec<reply::RingAnswer>) -> Vec<BatchAnswer> {
+        // The operations were built when they were queued. One refused for an old
+        // declaration is not rebuilt here; the declaration is dropped so that the
+        // next batch or call reads the one in force.
+        for (answer, bucket) in answers.iter().zip(&self.buckets) {
+            if matches!(answer, reply::RingAnswer::Error(e) if answered_for_an_old_declaration(e)) {
+                self.client.forget_bucket(&bucket.0, &bucket.1);
+            }
+        }
+        answers
+            .into_iter()
+            .map(|a| match a {
+                reply::RingAnswer::Reply(rr) => BatchAnswer {
+                    result: Some(write_result(&rr)),
+                    error: None,
+                },
+                reply::RingAnswer::Error(e) => BatchAnswer {
+                    result: None,
+                    error: Some(e),
+                },
+            })
+            .collect()
+    }
+}
+
+/// The answers of a batch whose frame was answered, sent again and then failed.
+/// The frame went out whole both times, so an operation the first answer called
+/// not applied was carried by the send that failed. When that send may have reached
+/// the server, the operation's outcome is unknown; when it did not, the first
+/// answer still holds. Operations the first answer settled keep that answer.
+fn after_a_failed_resend(
+    mut earlier: Vec<reply::RingAnswer>,
+    failure: &Error,
+    request_id: [u8; 16],
+) -> Vec<reply::RingAnswer> {
+    if !failure.is_unknown_outcome() {
+        return earlier;
+    }
+    let cause = failure.cause().unwrap_or(failure);
+    let note = format!(
+        "the batch was sent again under request ID {} and that send was not answered ({cause}), so this operation may or may not be applied. Send the batch again under the same ID (Batch::send_with) and it is applied at most once, or read the state back",
+        frame::hex_id(&request_id)
+    );
+    for answer in &mut earlier {
+        if let reply::RingAnswer::Error(e) = answer {
+            if e.code == UNAVAILABLE {
+                e.write_outcome = Some("unknown".into());
+                e.message = format!("{}; {note}", e.message);
+                e.display = format!("{}; {note}", e.display);
+            }
+        }
+    }
+    earlier
 }
 
 #[derive(Debug, Clone)]
@@ -2111,22 +2343,20 @@ pub struct BucketBatch<'b, 'a> {
 }
 
 fn make_op(
-    bucket: &Bucket,
     meta: &BucketMeta,
     id: &str,
     class: u8,
     doc: Option<&Document>,
-) -> Result<keyed::Op, Error> {
+) -> Result<keyed::Op, Unbuilt> {
     let fields = match doc {
         Some(d) => build_scalar_fields(meta, d)?,
         None => Vec::new(),
     };
     let id_value = if class == keyed::OP_INSERT || class == keyed::OP_UPSERT {
-        value_bytes(&Value::String(id.to_string())).map_err(Error::Protocol)?
+        value_bytes(&Value::String(id.to_string()))?
     } else {
         Vec::new()
     };
-    let _ = bucket;
     Ok(keyed::Op {
         class,
         bucket_id: meta.info.bucket_id,
@@ -2141,37 +2371,29 @@ fn make_op(
 
 impl<'b, 'a> BucketBatch<'b, 'a> {
     pub fn insert(&mut self, id: &str, doc: &Document) -> Result<(), Error> {
-        let meta = self
-            .batch
-            .client
-            .meta_for(&self.bucket.database, &self.bucket.name)?;
-        self.push_op(make_op(
-            self.bucket,
-            &meta,
-            id,
-            keyed::OP_INSERT,
-            Some(doc),
-        )?)
+        self.queue(id, keyed::OP_INSERT, Some(doc))
     }
     pub fn upsert(&mut self, id: &str, doc: &Document) -> Result<(), Error> {
-        let meta = self
-            .batch
-            .client
-            .meta_for(&self.bucket.database, &self.bucket.name)?;
-        self.push_op(make_op(
-            self.bucket,
-            &meta,
-            id,
-            keyed::OP_UPSERT,
-            Some(doc),
-        )?)
+        self.queue(id, keyed::OP_UPSERT, Some(doc))
     }
     pub fn delete(&mut self, id: &str) -> Result<(), Error> {
-        let meta = self
-            .batch
-            .client
-            .meta_for(&self.bucket.database, &self.bucket.name)?;
-        self.push_op(make_op(self.bucket, &meta, id, keyed::OP_DELETE, None)?)
+        self.queue(id, keyed::OP_DELETE, None)
+    }
+    /// Build one operation from the bucket's declaration, read again once when the
+    /// operation names a field the cached one does not have.
+    fn queue(&mut self, id: &str, class: u8, doc: Option<&Document>) -> Result<(), Error> {
+        let client = self.batch.client;
+        let (database, name) = (&self.bucket.database, &self.bucket.name);
+        let deadline = client.deadline();
+        let described = || client.refresh_meta(database, name, deadline);
+        let built = match client.cached_meta(database, name) {
+            None => make_op(&described()?, id, class, doc),
+            Some(meta) => match make_op(&meta, id, class, doc) {
+                Err(Unbuilt::Undeclared(_)) => make_op(&described()?, id, class, doc),
+                built => built,
+            },
+        };
+        self.push_op(built?)
     }
     fn push_op(&mut self, op: keyed::Op) -> Result<(), Error> {
         if self.batch.ops.len() >= MAX_BATCH_OPS {
@@ -2180,12 +2402,19 @@ impl<'b, 'a> BucketBatch<'b, 'a> {
             )));
         }
         self.batch.ops.push(op);
+        self.batch
+            .buckets
+            .push((self.bucket.database.clone(), self.bucket.name.clone()));
         Ok(())
     }
 }
 
 impl Client {
-    fn get_many_reads(&self, reads: &[keyed::RingRead]) -> Result<Vec<GetAnswer>, Error> {
+    fn get_many_reads(
+        &self,
+        reads: &[keyed::RingRead],
+        deadline: Instant,
+    ) -> Result<Vec<GetAnswer>, Error> {
         if reads.is_empty() {
             return Ok(Vec::new());
         }
@@ -2199,7 +2428,7 @@ impl Client {
             reads: reads.to_vec(),
         };
         let payload = batch::encode_ring_get_many(&req).map_err(Error::Protocol)?;
-        let r = self.call(op::RING_GET_MANY, &payload, None, Kind::Read, |frame| {
+        let read = |frame: Frame| {
             let r = ring_reply("RING_GET_MANY", &frame)?;
             if r.answers.len() != reads.len() {
                 return Err(Error::Decode(format!(
@@ -2209,7 +2438,15 @@ impl Client {
                 )));
             }
             Ok(r)
-        })?;
+        };
+        let r = self.call_by(
+            deadline,
+            op::RING_GET_MANY,
+            &payload,
+            None,
+            Kind::Read,
+            read,
+        )?;
         let mut out = Vec::new();
         for a in r.answers {
             match a {
@@ -2259,17 +2496,15 @@ pub fn value_bytes(value: &Value) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn build_scalar_fields(meta: &BucketMeta, doc: &Document) -> Result<Vec<keyed::FieldOp>, Error> {
+fn build_scalar_fields(meta: &BucketMeta, doc: &Document) -> Result<Vec<keyed::FieldOp>, Unbuilt> {
     let mut fields = Vec::new();
     for (name, value) in &doc.entries {
         if name == "_id_" {
             continue;
         }
-        let info = meta.fields.get(name).ok_or_else(|| {
-            Error::Protocol(format!("field {name:?} is not declared in the bucket"))
-        })?;
+        let info = require_field(meta, name)?;
         if is_store_type(&info.ty) {
-            return Err(Error::Protocol(format!(
+            return Err(Unbuilt::Invalid(format!(
                 "field {name:?} is a {}; write it through its store methods",
                 info.ty
             )));
@@ -2278,7 +2513,7 @@ fn build_scalar_fields(meta: &BucketMeta, doc: &Document) -> Result<Vec<keyed::F
             field_id: info.id,
             op_code: 0,
             verb: 0,
-            value: value_bytes(value).map_err(Error::Protocol)?,
+            value: value_bytes(value)?,
         });
     }
     Ok(fields)
@@ -2296,11 +2531,11 @@ fn build_write_op<F>(
     enc_id: &[u8],
     doc: &Document,
     make: F,
-) -> Result<keyed::RingKeyedRequest, String>
+) -> Result<keyed::RingKeyedRequest, Unbuilt>
 where
     F: FnOnce(&BucketMeta, &[u8], Vec<keyed::FieldOp>, Vec<u8>) -> keyed::Op,
 {
-    let fields = build_scalar_fields(meta, doc).map_err(|e| e.to_string())?;
+    let fields = build_scalar_fields(meta, doc)?;
     let id = String::from_utf8_lossy(&decode_string_component(enc_id)?).to_string();
     let id_value = value_bytes(&Value::String(id))?;
     Ok(keyed::RingKeyedRequest {
@@ -2331,13 +2566,10 @@ fn decode_string_component(enc_id: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn build_update_fields(meta: &BucketMeta, update: &Update) -> Result<Vec<keyed::FieldOp>, String> {
+fn build_update_fields(meta: &BucketMeta, update: &Update) -> Result<Vec<keyed::FieldOp>, Unbuilt> {
     let mut fields = Vec::new();
-    let mut add = |name: &str, op_code: u8, value: Vec<u8>| -> Result<(), String> {
-        let info = meta
-            .fields
-            .get(name)
-            .ok_or_else(|| format!("field {name:?} is not declared in the bucket"))?;
+    let mut add = |name: &str, op_code: u8, value: Vec<u8>| -> Result<(), Unbuilt> {
+        let info = require_field(meta, name)?;
         fields.push(keyed::FieldOp {
             field_id: info.id,
             op_code,
@@ -2371,20 +2603,21 @@ fn build_update_fields(meta: &BucketMeta, update: &Update) -> Result<Vec<keyed::
         add(name, 8, value_bytes(v)?)?;
     }
     for (from, to) in &update.rename {
-        let target = meta
-            .fields
-            .get(to)
-            .ok_or_else(|| format!("field {to:?} is not declared in the bucket"))?;
+        let target = require_field(meta, to)?;
         add(from, 9, target.id.to_be_bytes().to_vec())?;
     }
     Ok(fields)
 }
 
-fn require_field(meta: &BucketMeta, field: &str) -> Result<FieldInfo, Error> {
-    meta.fields
-        .get(field)
-        .cloned()
-        .ok_or_else(|| Error::Protocol(format!("field {field:?} is not declared")))
+/// The field as `meta` declares it. A request is built from the declaration it is
+/// sent under, so one sent again after the declaration was read again names the
+/// field by the ID it has now.
+fn require_field(meta: &BucketMeta, field: &str) -> Result<FieldInfo, Unbuilt> {
+    meta.fields.get(field).cloned().ok_or_else(|| {
+        Unbuilt::Undeclared(format!(
+            "field {field:?} is not declared in the bucket; run describe_bucket to list its fields, or alter_bucket to add it"
+        ))
+    })
 }
 
 fn element_arg(element: &Document) -> Result<Vec<u8>, Error> {

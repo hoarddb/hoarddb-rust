@@ -2,7 +2,6 @@
 // Licensed under the Apache License, Version 2.0.
 
 //! What ships around the code: the manifest, SECURITY.md, NOTICE, README and
-//! the test data. Each check here stood for a finding of the pre-publish review.
 
 use std::path::{Path, PathBuf};
 

@@ -6,8 +6,7 @@ license = "Apache-2.0"
 description = "Rust driver for hoardDB ring (cluster) servers"
 repository = "https://github.com/hoarddb/hoarddb-rust"
 readme = "README.md"
-# The review and its reproductions are working papers of the repository, not part of
-# the crate.
+# Working papers of the repository are not part of the crate.
 exclude = ["internal-docs/"]
 
 [lib]

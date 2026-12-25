@@ -254,7 +254,9 @@ pub fn decimal128_from_string(text: &str) -> Result<[u8; 16], BsonError> {
         return Err(err("not digits"));
     }
     let digits: String = int_part.chars().chain(frac_part.chars()).collect();
-    let mut exponent = explicit_exp - frac_part.len() as i32;
+    // In 64 bits: an exponent at the edge of i32 minus the fraction's length, or plus
+    // the zeros stripped below, does not fit i32, and it is refused further down.
+    let mut exponent = i64::from(explicit_exp) - frac_part.len() as i64;
     // Strip leading zeros.
     let trimmed = digits.trim_start_matches('0');
     let leading = digits.len() - trimmed.len();
@@ -262,10 +264,10 @@ pub fn decimal128_from_string(text: &str) -> Result<[u8; 16], BsonError> {
     let _ = leading;
     if digits.is_empty() {
         // Zero: keep exponent within range; the canonical form keeps exponent and sign.
-        if !(-DEC_EXP_BIAS..=6111).contains(&exponent) {
+        if !(-i64::from(DEC_EXP_BIAS)..=6111).contains(&exponent) {
             return Err(err("exponent out of range"));
         }
-        let mut bits = ((exponent + DEC_EXP_BIAS) as u128) << 113;
+        let mut bits = ((exponent + i64::from(DEC_EXP_BIAS)) as u128) << 113;
         if negative {
             bits |= DEC_SIGN_MASK;
         }
@@ -280,14 +282,14 @@ pub fn decimal128_from_string(text: &str) -> Result<[u8; 16], BsonError> {
             return Err(err("more than 34 significant digits"));
         }
     }
-    if !(-DEC_EXP_BIAS..=6111).contains(&exponent) {
+    if !(-i64::from(DEC_EXP_BIAS)..=6111).contains(&exponent) {
         return Err(err("exponent out of range"));
     }
     let significand: u128 = digits.parse().map_err(|_| err("significand"))?;
     if significand >= (1u128 << 113) {
         return Err(err("significand too large"));
     }
-    let mut bits = significand | (((exponent + DEC_EXP_BIAS) as u128) << 113);
+    let mut bits = significand | (((exponent + i64::from(DEC_EXP_BIAS)) as u128) << 113);
     if negative {
         bits |= DEC_SIGN_MASK;
     }

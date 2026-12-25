@@ -6,6 +6,11 @@
 /// Parse an RFC 3339 instant such as `1969-12-31T23:59:59.9995Z` into milliseconds since the
 /// Unix epoch, flooring sub-millisecond digits toward negative infinity (frozen vectors).
 pub fn parse_instant_ms(text: &str) -> Result<i64, String> {
+    // An instant is ASCII, and the fields below are cut out by byte position: a
+    // wider character would put a cut inside it.
+    if !text.is_ascii() {
+        return Err("instant holds a character outside ASCII".into());
+    }
     let bytes = text.as_bytes();
     if bytes.len() < 20 {
         return Err("instant too short".into());

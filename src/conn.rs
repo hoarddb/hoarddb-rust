@@ -19,7 +19,10 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
+/// What a call can fail with. More kinds may be added, so a `match` on it needs a
+/// wildcard arm.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Error {
     /// A ring refusal from an ERROR frame.
     Ring(RingError),
@@ -61,7 +64,14 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::UnknownOutcome { cause, .. } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl Error {
     pub fn is_not_found(&self) -> bool {
@@ -558,9 +568,10 @@ pub(crate) fn refusal_of(payload: &[u8]) -> Result<Error, Error> {
 /// Refuse a request over the frame limit before anything is sent.
 pub(crate) fn check_payload_size(len: usize) -> Result<(), Error> {
     if len > frame::MAX_PAYLOAD {
-        let wanted = len + 1 + 16;
         return Err(Error::Protocol(format!(
-            "request payload of {len} bytes: a frame carries at most 33,554,432 bytes (1 + 16 + {wanted}); split the batch or use a smaller value"
+            "a request payload of {len} bytes makes a frame of {} bytes (1 opcode + 16 request ID + {len} payload), and a frame carries at most {} bytes; split the batch or use a smaller value",
+            len + 1 + 16,
+            frame::MAX_FRAME_LENGTH
         )));
     }
     Ok(())
@@ -835,8 +846,18 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Er
         .to_socket_addrs()
         .map_err(|e| Error::Transport(format!("cannot resolve {shown}: {e}")))?
         .collect();
+    // One limit for every address the name resolves to, not one each.
+    let deadline = Instant::now() + timeout;
     for sa in addrs {
-        match TcpStream::connect_timeout(&sa, timeout) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            last_err.get_or_insert(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the dial timeout passed before a connection was made",
+            ));
+            break;
+        }
+        match TcpStream::connect_timeout(&sa, left) {
             Ok(s) => return Ok(s),
             Err(e) => last_err = Some(e),
         }
