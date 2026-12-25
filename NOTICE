@@ -1,0 +1,72 @@
+hoarddb-rust
+Copyright 2026 Boeger IT Sh.p.k
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+The testdata/ directory is the frozen contract from the hoardDB project
+(Apache-2.0).
+
+This product uses third-party Rust crates, each under its own licence. The
+list is every package in Cargo.lock, with the licence its own manifest states
+and how the driver uses it. tests/packaging.rs fails when a locked package is
+missing here. Cargo.lock has the exact versions.
+
+  argon2                   MIT OR Apache-2.0                                    linked into the driver
+  base64                   MIT OR Apache-2.0                                    linked into the driver
+  base64ct                 Apache-2.0 OR MIT                                    linked into the driver
+  blake2                   MIT OR Apache-2.0                                    linked into the driver
+  block-buffer             MIT OR Apache-2.0                                    linked into the driver
+  cc                       MIT OR Apache-2.0                                    build time only
+  cfg-if                   MIT OR Apache-2.0                                    linked into the driver
+  cpufeatures              MIT OR Apache-2.0                                    linked into the driver
+  crypto-common            MIT OR Apache-2.0                                    linked into the driver
+  digest                   MIT OR Apache-2.0                                    linked into the driver
+  find-msvc-tools          MIT OR Apache-2.0                                    build time only
+  generic-array            MIT                                                  linked into the driver
+  getrandom                MIT OR Apache-2.0                                    linked into the driver
+  hex                      MIT OR Apache-2.0                                    tests only
+  hmac                     MIT OR Apache-2.0                                    linked into the driver
+  itoa                     MIT OR Apache-2.0                                    tests only
+  libc                     MIT OR Apache-2.0                                    linked into the driver
+  memchr                   Unlicense OR MIT                                     tests only
+  once_cell                MIT OR Apache-2.0                                    linked into the driver
+  password-hash            MIT OR Apache-2.0                                    linked into the driver
+  proc-macro2              MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  quote                    MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  rand_core                MIT OR Apache-2.0                                    linked into the driver
+  ring                     Apache-2.0 AND ISC                                   linked into the driver
+  rustls                   Apache-2.0 OR ISC OR MIT                             linked into the driver
+  rustls-pki-types         MIT OR Apache-2.0                                    linked into the driver
+  rustls-webpki            ISC                                                  linked into the driver
+  serde                    MIT OR Apache-2.0                                    linked into the driver
+  serde_core               MIT OR Apache-2.0                                    linked into the driver
+  serde_derive             MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  serde_json               MIT OR Apache-2.0                                    tests only
+  sha2                     MIT OR Apache-2.0                                    linked into the driver
+  shlex                    MIT OR Apache-2.0                                    build time only
+  subtle                   BSD-3-Clause                                         linked into the driver
+  syn                      MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  typenum                  MIT OR Apache-2.0                                    linked into the driver
+  unicode-ident            (MIT OR Apache-2.0) AND Unicode-3.0                  in Cargo.lock for other targets or features; not built on Linux
+  untrusted                ISC                                                  linked into the driver
+  version_check            MIT OR Apache-2.0                                    build time only
+  wasi                     Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT  in Cargo.lock for other targets or features; not built on Linux
+  windows-sys              MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows-targets          MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows_aarch64_gnullvm  MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows_aarch64_msvc     MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows_i686_gnu         MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows_i686_gnullvm     MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows_i686_msvc        MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows_x86_64_gnu       MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows_x86_64_gnullvm   MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  windows_x86_64_msvc      MIT OR Apache-2.0                                    in Cargo.lock for other targets or features; not built on Linux
+  zeroize                  Apache-2.0 OR MIT                                    linked into the driver
+  zmij                     MIT                                                  tests only
+
+subtle is BSD-3-Clause: redistribution in binary form must reproduce its
+copyright notice, conditions and disclaimer (see the crate's LICENSE file).
+ring is "Apache-2.0 AND ISC"; rustls-webpki and untrusted are ISC.
+unicode-ident also carries the Unicode-3.0 licence for its data tables; it is
+reached only through serde's optional derive macros, which the driver does
+not enable, so it is not built.

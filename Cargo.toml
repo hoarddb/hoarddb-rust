@@ -1,0 +1,38 @@
+[package]
+name = "hoarddb"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Rust driver for hoardDB ring (cluster) servers"
+repository = "https://github.com/hoarddb/hoarddb-rust"
+readme = "README.md"
+# The review and its reproductions are working papers of the repository, not part of
+# the crate.
+exclude = ["internal-docs/"]
+
+[lib]
+name = "hoarddb"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+hmac = "0.12"
+argon2 = "0.5"
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+serde = "1"
+
+# geteuid and O_NOFOLLOW for the known_servers file-safety checks.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+hex = "0.4"
+ring = "0.17"
+serde_json = { version = "1", features = ["unbounded_depth"] }
+
+# Argon2id at the protocol's cost takes seconds per login unoptimised, and the tests
+# log in hundreds of times; dependencies are built optimised in development too.
+[profile.dev.package."*"]
+opt-level = 2
